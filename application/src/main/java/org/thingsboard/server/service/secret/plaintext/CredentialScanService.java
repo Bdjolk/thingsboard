@@ -11,10 +11,9 @@ import org.springframework.stereotype.Service;
 import org.thingsboard.common.util.JacksonUtil;
 import org.thingsboard.server.common.data.AdminSettings;
 import org.thingsboard.server.common.data.id.TenantId;
-import org.thingsboard.server.common.data.notification.rule.trigger.PlainTextCredentialsTrigger;
+import org.thingsboard.server.common.data.housekeeper.HousekeeperTask;
 import org.thingsboard.server.common.data.page.KeysetIterable;
-import org.thingsboard.server.common.data.secret.PlainTextCredentialFinding;
-import org.thingsboard.server.common.msg.notification.NotificationRuleProcessor;
+import org.thingsboard.server.common.msg.housekeeper.HousekeeperClient;
 import org.thingsboard.server.common.msg.queue.ServiceType;
 import org.thingsboard.server.dao.settings.AdminSettingsService;
 import org.thingsboard.server.dao.tenant.TenantService;
@@ -25,17 +24,18 @@ import javax.sql.DataSource;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.util.List;
 
 /**
- * Scheduled check for credentials saved as plain text.
+ * Schedules the check for credentials saved as plain text.
  * <p>
  * Every {@code tick_ms} the node that owns the system tenant partition takes a Postgres advisory lock (so two nodes
- * never run it at the same time during rebalancing) and runs the check when the last run, stored in the system
- * admin settings ({@value #STATE_SETTINGS_KEY}), is at least {@code interval_ms} old. Restarts therefore never
- * postpone the check by more than one tick.
+ * never queue the check at the same time during rebalancing) and, when the last run, stored in the system
+ * admin settings ({@value #STATE_SETTINGS_KEY}), is at least {@code interval_ms} old, queues one housekeeper task
+ * per tenant. Restarts therefore never postpone the check by more than one tick.
  * <p>
- * Tenants (and the system) without an enabled "Plain-text credentials" notification rule are not checked.
+ * The tasks are run by {@code PlainTextCredentialsCheckTaskProcessor}: the housekeeper retries a failed tenant and
+ * reports it after the last attempt. Tenants (and the system) without an enabled "Plain-text credentials"
+ * notification rule are not queued.
  */
 @Slf4j
 @TbCoreComponent
@@ -49,7 +49,7 @@ public class CredentialScanService {
     static final long ADVISORY_LOCK_KEY = 0x7462_7074_6372_6564L;
 
     private final PlainTextCredentialsService plainTextCredentialsService;
-    private final NotificationRuleProcessor notificationRuleProcessor;
+    private final HousekeeperClient housekeeperClient;
     private final TenantService tenantService;
     private final PartitionService partitionService;
     private final AdminSettingsService adminSettingsService;
@@ -59,10 +59,6 @@ public class CredentialScanService {
     private long intervalMs;
     @Value("${security.plain_text_credentials_check.batch_count:100}")
     private int batchCount;
-    @Value("${security.plain_text_credentials_check.pause_ms:100}")
-    private long pauseMs;
-    @Value("${security.plain_text_credentials_check.notification.max_rows:10}")
-    private int maxRows;
 
     @Scheduled(initialDelayString = "#{T(org.apache.commons.lang3.RandomUtils).nextLong(0, ${security.plain_text_credentials_check.tick_ms:3600000}L)}",
             fixedDelayString = "${security.plain_text_credentials_check.tick_ms:3600000}")
@@ -79,7 +75,7 @@ public class CredentialScanService {
             try {
                 long now = System.currentTimeMillis();
                 if (now - getLastRunTs() >= intervalMs) {
-                    checkAll();
+                    queueAll();
                     saveLastRunTs(now);
                 }
             } finally {
@@ -90,41 +86,26 @@ public class CredentialScanService {
         }
     }
 
-    void checkAll() throws InterruptedException {
+    void queueAll() {
         long startTs = System.currentTimeMillis();
-        int checked = 0;
+        int queued = 0;
         for (TenantId tenantId : new KeysetIterable<>(tenantService::findTenantIdsAfter, batchCount)) {
-            if (checkTenant(tenantId)) {
-                checked++;
-                if (pauseMs > 0) {
-                    Thread.sleep(pauseMs);
-                }
+            if (queue(tenantId)) {
+                queued++;
             }
         }
-        if (checkTenant(TenantId.SYS_TENANT_ID)) {
-            checked++;
+        if (queue(TenantId.SYS_TENANT_ID)) {
+            queued++;
         }
-        log.info("Plain-text credentials check finished for {} tenant(s) in {} ms", checked, System.currentTimeMillis() - startTs);
+        log.info("Plain-text credentials check queued for {} tenant(s) in {} ms", queued, System.currentTimeMillis() - startTs);
     }
 
-    /** @return true when the tenant has an enabled rule and was checked */
-    public boolean checkTenant(TenantId tenantId) {
+    /** @return true when the tenant has an enabled rule and its check was queued */
+    private boolean queue(TenantId tenantId) {
         if (!plainTextCredentialsService.isRuleEnabledInDb(tenantId)) {
             return false;
         }
-        try {
-            List<PlainTextCredentialFinding> findings = plainTextCredentialsService.check(tenantId);
-            log.debug("[{}] Plain-text credentials check: {} finding(s)", tenantId, findings.size());
-            if (!findings.isEmpty()) {
-                notificationRuleProcessor.process(PlainTextCredentialsTrigger.builder()
-                        .tenantId(tenantId)
-                        .count(findings.size())
-                        .findings(List.copyOf(findings.subList(0, Math.min(Math.max(maxRows, 0), findings.size()))))
-                        .build());
-            }
-        } catch (Exception e) {
-            log.warn("[{}] Plain-text credentials check failed: {}", tenantId, e.getMessage());
-        }
+        housekeeperClient.submitTask(HousekeeperTask.checkPlainTextCredentials(tenantId));
         return true;
     }
 

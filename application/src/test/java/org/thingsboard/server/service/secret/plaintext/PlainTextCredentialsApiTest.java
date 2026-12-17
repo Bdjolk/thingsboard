@@ -35,6 +35,7 @@ import org.thingsboard.server.common.data.secret.PlainTextCredentialsCheckResult
 import org.thingsboard.server.dao.notification.DefaultNotifications;
 import org.thingsboard.server.dao.service.DaoSqlTest;
 import org.thingsboard.server.dao.settings.AdminSettingsService;
+import org.thingsboard.server.service.housekeeper.processor.PlainTextCredentialsCheckTaskProcessor;
 import org.thingsboard.server.service.install.lts.V4_4_2_1Migration;
 import org.thingsboard.server.service.notification.AbstractNotificationApiTest;
 
@@ -56,6 +57,8 @@ public class PlainTextCredentialsApiTest extends AbstractNotificationApiTest {
     @Autowired
     private CredentialScanService scanService;
     @Autowired
+    private PlainTextCredentialsCheckTaskProcessor checkProcessor;
+    @Autowired
     private AdminSettingsService adminSettingsService;
     @Autowired
     private V4_4_2_1Migration migration;
@@ -64,7 +67,7 @@ public class PlainTextCredentialsApiTest extends AbstractNotificationApiTest {
 
     @Before
     public void setUp() throws Exception {
-        ReflectionTestUtils.setField(scanService, "maxRows", 10);
+        ReflectionTestUtils.setField(checkProcessor, "maxRows", 10);
         adminSettingsService.deleteAdminSettingsByTenantIdAndKey(TenantId.SYS_TENANT_ID, CredentialScanService.STATE_SETTINGS_KEY);
         fakePassword = "Fake" + RandomStringUtils.randomAlphanumeric(20);
         loginTenantAdmin();
@@ -91,7 +94,7 @@ public class PlainTextCredentialsApiTest extends AbstractNotificationApiTest {
         assertThat(result.isActive()).isTrue();
         assertThat(result.getCheckedTs()).isNull(); // the request itself never runs a check
 
-        assertThat(scanService.checkTenant(tenantId)).isTrue();
+        assertThat(checkProcessor.checkTenant(tenantId)).isTrue();
         String body = doGet("/api/secret/plainTextUsages", String.class);
         assertThat(body).doesNotContain(fakePassword);
         result = JacksonUtil.fromString(body, PlainTextCredentialsCheckResult.class);
@@ -123,22 +126,26 @@ public class PlainTextCredentialsApiTest extends AbstractNotificationApiTest {
         createNotificationRule(new PlainTextCredentialsNotificationRuleTriggerConfig(), "Subject", "Text",
                 createNotificationTarget(tenantAdminUserId).getId());
 
+        // the tick queues one housekeeper task per tenant with an enabled rule; the processor runs the check
         scanService.scheduledCheck();
         long lastRunTs = scanService.getLastRunTs();
         assertThat(lastRunTs).isPositive();
-        Long checkedTs = doGet("/api/secret/plainTextUsages", PlainTextCredentialsCheckResult.class).getCheckedTs();
-        assertThat(checkedTs).isNotNull();
+        Long checkedTs = await().atMost(TIMEOUT, TimeUnit.SECONDS)
+                .until(() -> doGet("/api/secret/plainTextUsages", PlainTextCredentialsCheckResult.class).getCheckedTs(), ts -> ts != null);
 
-        // a restart or the next tick within the interval does not run the check again
+        // a restart or the next tick within the interval does not queue the check again
         scanService.scheduledCheck();
         assertThat(scanService.getLastRunTs()).isEqualTo(lastRunTs);
+        TimeUnit.SECONDS.sleep(2);
         assertThat(doGet("/api/secret/plainTextUsages", PlainTextCredentialsCheckResult.class).getCheckedTs()).isEqualTo(checkedTs);
 
-        // once the interval has passed, it runs
+        // once the interval has passed, it is queued and run again
         scanService.saveLastRunTs(System.currentTimeMillis() - TimeUnit.DAYS.toMillis(2));
         scanService.scheduledCheck();
         assertThat(scanService.getLastRunTs()).isGreaterThanOrEqualTo(lastRunTs);
-        assertThat(doGet("/api/secret/plainTextUsages", PlainTextCredentialsCheckResult.class).getCheckedTs()).isGreaterThanOrEqualTo(checkedTs);
+        long previousCheckedTs = checkedTs;
+        await().atMost(TIMEOUT, TimeUnit.SECONDS)
+                .until(() -> doGet("/api/secret/plainTextUsages", PlainTextCredentialsCheckResult.class).getCheckedTs(), ts -> ts != null && ts > previousCheckedTs);
     }
 
     @Test
@@ -148,7 +155,7 @@ public class PlainTextCredentialsApiTest extends AbstractNotificationApiTest {
         NotificationRule rule = createNotificationRule(new PlainTextCredentialsNotificationRuleTriggerConfig(),
                 "Credentials saved as plain text", "${count} credential(s): ${findings}", target.getId());
 
-        assertThat(scanService.checkTenant(tenantId)).isTrue();
+        assertThat(checkProcessor.checkTenant(tenantId)).isTrue();
         List<Notification> notifications = await().atMost(TIMEOUT, TimeUnit.SECONDS)
                 .until(() -> getMyNotifications(false, 10).stream()
                         .filter(n -> n.getType() == NotificationType.PLAIN_TEXT_CREDENTIALS).toList(), list -> list.size() == 1);
@@ -157,13 +164,13 @@ public class PlainTextCredentialsApiTest extends AbstractNotificationApiTest {
 
         rule.setEnabled(false);
         saveNotificationRule(rule);
-        assertThat(scanService.checkTenant(tenantId)).isFalse();
+        assertThat(checkProcessor.checkTenant(tenantId)).isFalse();
 
         rule.setEnabled(true);
         rule = saveNotificationRule(rule);
         doDelete("/api/notification/rule/" + rule.getId()).andExpect(status().isOk());
         awaitNotificationRulesCacheUpdate(tenantId, NotificationRuleTriggerType.PLAIN_TEXT_CREDENTIALS);
-        assertThat(scanService.checkTenant(tenantId)).isFalse();
+        assertThat(checkProcessor.checkTenant(tenantId)).isFalse();
 
         TimeUnit.SECONDS.sleep(2);
         assertThat(getMyNotifications(false, 10).stream()
@@ -172,13 +179,13 @@ public class PlainTextCredentialsApiTest extends AbstractNotificationApiTest {
 
     @Test
     public void testScan_findingsTextIsLimitedToMaxRows() throws Exception {
-        ReflectionTestUtils.setField(scanService, "maxRows", 1);
+        ReflectionTestUtils.setField(checkProcessor, "maxRows", 1);
         createRuleChain("Chain A", "Mail A", JacksonUtil.newObjectNode().put("password", fakePassword));
         createRuleChain("Chain B", "Mail B", JacksonUtil.newObjectNode().put("password", fakePassword + "b"));
         createNotificationRule(new PlainTextCredentialsNotificationRuleTriggerConfig(),
                 "Subject", "${count}: ${findings}", createNotificationTarget(tenantAdminUserId).getId());
 
-        scanService.checkTenant(tenantId);
+        checkProcessor.checkTenant(tenantId);
         Notification notification = await().atMost(TIMEOUT, TimeUnit.SECONDS)
                 .until(() -> getMyNotifications(false, 10).stream()
                         .filter(n -> n.getType() == NotificationType.PLAIN_TEXT_CREDENTIALS).findFirst().orElse(null), n -> n != null);
@@ -277,9 +284,9 @@ public class PlainTextCredentialsApiTest extends AbstractNotificationApiTest {
         createRuleChain("Mail chain", "Send mail", JacksonUtil.newObjectNode().put("password", fakePassword));
         createNotificationRule(new PlainTextCredentialsNotificationRuleTriggerConfig(), "Subject", "Text",
                 createNotificationTarget(tenantAdminUserId).getId());
-        scanService.scheduledCheck(); // stores the tenant result and the run state
-        Long checkedTs = doGet("/api/secret/plainTextUsages", PlainTextCredentialsCheckResult.class).getCheckedTs();
-        assertThat(checkedTs).isNotNull();
+        scanService.scheduledCheck(); // stores the run state and queues the check, which stores the tenant result
+        Long checkedTs = await().atMost(TIMEOUT, TimeUnit.SECONDS)
+                .until(() -> doGet("/api/secret/plainTextUsages", PlainTextCredentialsCheckResult.class).getCheckedTs(), ts -> ts != null);
 
         for (String key : List.of(PlainTextCredentialsService.RESULT_SETTINGS_KEY, CredentialScanService.STATE_SETTINGS_KEY)) {
             AdminSettings tampered = new AdminSettings();

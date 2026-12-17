@@ -24,7 +24,8 @@ public enum HousekeeperTaskType {
     DELETE_CALCULATED_FIELDS("calculated fields deletion"),
     DELETE_JOBS("jobs deletion"),
     DELETE_AI_USER_DATA("AI user data deletion"),
-    DELETE_AI_TENANT_DATA("AI tenant data deletion");
+    DELETE_AI_TENANT_DATA("AI tenant data deletion"),
+    CHECK_PLAIN_TEXT_CREDENTIALS("plain-text credentials check");
 
     private final String description;
 

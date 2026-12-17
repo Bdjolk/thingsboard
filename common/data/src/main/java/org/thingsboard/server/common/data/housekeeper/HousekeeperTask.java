@@ -105,6 +105,11 @@ public class HousekeeperTask implements Serializable {
         return new HousekeeperTask(tenantId, tenantId, HousekeeperTaskType.DELETE_AI_TENANT_DATA);
     }
 
+    /** One task per tenant (SYS_TENANT_ID for the system settings): the daily plain-text credentials check. */
+    public static HousekeeperTask checkPlainTextCredentials(TenantId tenantId) {
+        return new HousekeeperTask(tenantId, tenantId, HousekeeperTaskType.CHECK_PLAIN_TEXT_CREDENTIALS);
+    }
+
     @JsonIgnore
     public String getDescription() {
         return taskType.getDescription() + " for " + entityId.getEntityType().getNormalName().toLowerCase() + " " + entityId.getId();
